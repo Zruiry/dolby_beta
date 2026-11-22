@@ -834,28 +834,63 @@ class EAPIHook(private val module: XposedModule, private val appContext: Context
             val packageIndex = url.indexOf("/package/")
             val afterPackage = url.substring(packageIndex + "/package/".length)
 
-            // Base64部分在第一个/之前
-            val slashIndex = afterPackage.indexOf('/')
+            // 去掉query后再取base64段，兼容 .../package/{base64}/{songId}.mp3?xxx
+            val queryIndex = afterPackage.indexOf('?')
+            val packagePath = if (queryIndex >= 0) afterPackage.substring(0, queryIndex) else afterPackage
+
+            // base64段位于最后一个/之前（其后为 {songId}.{ext}）
+            val slashIndex = packagePath.lastIndexOf('/')
             if (slashIndex <= 0) return null
 
-            val base64Part = afterPackage.substring(0, slashIndex)
-
-            // Base64解码（注意：URL安全的Base64可能将+替换为-，/替换为_）
-            val decoded = android.util.Base64.decode(base64Part, android.util.Base64.DEFAULT)
-            val actualUrl = String(decoded, Charsets.UTF_8)
+            val base64Part = packagePath.substring(0, slashIndex)
+            val actualUrl = decodeBase64Compat(base64Part)
 
             // 验证解码结果是有效的URL
-            if (actualUrl.startsWith("http://") || actualUrl.startsWith("https://")) {
+            if (actualUrl != null) {
                 LogUtils.d("EAPIHook: /package/ URL解码成功 - 原始=$url")
                 LogUtils.d("EAPIHook: /package/ URL解码结果=$actualUrl")
                 return actualUrl
             }
-            LogUtils.w("EAPIHook: /package/ Base64解码结果不是有效URL: $actualUrl")
+            LogUtils.w("EAPIHook: /package/ Base64解码失败 - ${base64Part.take(48)}...")
             return null
         } catch (e: Exception) {
             LogUtils.e("EAPIHook: /package/ URL解码失败 - ${e.message}")
             return null
         }
+    }
+
+    /**
+     * 容错解码代理服务器的package Base64段
+     *
+     * 代理服务器使用URL-safe Base64编码（+ → -、/ → _），用Base64.DEFAULT解码会抛
+     * "bad base-64"，导致URL无法还原成实际音源地址，客户端只能拿到 /package/ 路径
+     * （直连该路径返回JSON而非音频），表现为歌曲一直缓冲。
+     *
+     * @return 解码后的URL，两种编码均失败时返回null
+     */
+    private fun decodeBase64Compat(base64Part: String): String? {
+        val hasUrlSafeChar = base64Part.contains('-') || base64Part.contains('_')
+        // 含 -/_ 时优先按 URL_SAFE 解，否则优先标准表；另一种作回退
+        val flags = if (hasUrlSafeChar) {
+            intArrayOf(
+                android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP,
+                android.util.Base64.DEFAULT
+            )
+        } else {
+            intArrayOf(
+                android.util.Base64.DEFAULT,
+                android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP
+            )
+        }
+        for (flag in flags) {
+            try {
+                val decoded = String(android.util.Base64.decode(base64Part, flag), Charsets.UTF_8)
+                if (decoded.startsWith("http://") || decoded.startsWith("https://")) return decoded
+            } catch (_: Exception) {
+                // 换另一种编码表重试
+            }
+        }
+        return null
     }
 
     /**
