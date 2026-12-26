@@ -164,7 +164,7 @@ object ScriptHelper {
         val setting = SettingHelper.getInstance()
         val localPort = setting.getProxyLocalPort()
         return String.format(
-            "export ENABLE_FLAC=%s&&export MIN_BR=%s&&export QQ_COOKIE=\"%s\"&&export MIGU_COOKIE=\"%s\"&&libnode.so app.js -a 127.0.0.1 -o %s -p %s",
+            "export ENABLE_FLAC=%s&&export MIN_BR=%s&&export FOLLOW_SOURCE_ORDER=true&&export QQ_COOKIE=\"%s\"&&export MIGU_COOKIE=\"%s\"&&libnode.so app.js -a 127.0.0.1 -o %s -p %s",
             setting.getSetting(SettingHelper.proxy_flac_key),
             if (setting.getSetting(SettingHelper.proxy_priority_key)) "256000" else "96000",
             setting.getQqCookie(),

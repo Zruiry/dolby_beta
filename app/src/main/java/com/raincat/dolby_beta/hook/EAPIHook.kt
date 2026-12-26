@@ -14,6 +14,7 @@ import com.raincat.dolby_beta.helper.ClassHelper
 import com.raincat.dolby_beta.helper.EApiHookHelper
 import com.raincat.dolby_beta.helper.EAPIHelper
 import com.raincat.dolby_beta.helper.ExtraHelper
+import com.raincat.dolby_beta.helper.LocalVipHelper
 import com.raincat.dolby_beta.helper.SettingHelper
 import com.raincat.dolby_beta.net.HTTPSTrustManager
 import com.raincat.dolby_beta.utils.LogUtils
@@ -265,6 +266,35 @@ class EAPIHook(private val module: XposedModule, private val appContext: Context
                         throw t
                     }
 
+                    // ===== 本地会员：改写会员相关接口响应（独立于音源代理开关，由 beauty_vip_key 驱动）=====
+                    // 必须在代理开关判断之前执行，确保仅开本地会员时也生效
+                    if (result != null && LocalVipHelper.isEnabled()
+                        && LocalVipHelper.isVipResponsePath(urlPath)
+                    ) {
+                        try {
+                            val response = result
+                            val responseBody = callMethod(response, "body")
+                            if (responseBody != null) {
+                                val contentType = callMethod(responseBody, "contentType")
+                                val original = readResponseBodyString(responseBody)
+                                if (!TextUtils.isEmpty(original)) {
+                                    val modified = LocalVipHelper.modifyResponse(urlPath, original)
+                                    val finalContent = modified ?: original
+                                    val newResponse = rebuildResponseBody(response, contentType, finalContent)
+                                    if (newResponse != null) {
+                                        return newResponse
+                                    }
+                                    // 重建失败：用原始内容构造兜底响应，避免返回已消费 body 的原响应
+                                    val fallback = buildErrorResponse(chain, original)
+                                    if (fallback != null) return fallback
+                                }
+                            }
+                        } catch (t: Throwable) {
+                            LogUtils.w("LocalVipHook: 处理会员接口响应异常 ${t.message}")
+                        }
+                        return result
+                    }
+
                     // ===== 去广告：剥离广告数据接口响应（独立于音源代理开关，由 beauty_ad_key 驱动）=====
                     // 必须在代理开关判断之前执行，确保仅开去广告时也生效
                     val adEnabled = SettingHelper.getInstance().isEnable(SettingHelper.beauty_ad_key)
@@ -406,7 +436,8 @@ class EAPIHook(private val module: XposedModule, private val appContext: Context
         val bodyMethod = newResponse.javaClass.getDeclaredMethod("body", responseBodyClass)
         newResponse = bodyMethod.invoke(newResponse, newBody)!!
         val headerMethod = newResponse.javaClass.getDeclaredMethod("header", String::class.java, String::class.java)
-        newResponse = headerMethod.invoke(newResponse, "Content-Length", content.length.toString())!!
+        val contentLength = content.toByteArray(Charsets.UTF_8).size.toString()
+        newResponse = headerMethod.invoke(newResponse, "Content-Length", contentLength)!!
         newResponse = callMethod(newResponse, "build")!!
         return newResponse
     }
@@ -645,6 +676,10 @@ class EAPIHook(private val module: XposedModule, private val appContext: Context
                 // 响应数据为空时，直接将代理返回的音源数据添加到data数组
                 if (dataArray.length() == 0) {
                     proxySong.put("code", 200)
+                    // 本地会员：清洗代理返回中的试听/免费听字段
+                    if (LocalVipHelper.isEnabled()) {
+                        LocalVipHelper.sanitizeSongUrlInfo(proxySong)
+                    }
                     dataArray.put(proxySong)
                     replacedCount++
                     LogUtils.d("EAPIHook: [$modeTag] 歌曲ID=$proxySongId 添加成功（响应原为空）")
@@ -661,12 +696,17 @@ class EAPIHook(private val module: XposedModule, private val appContext: Context
                         songObj.put("flag", 0)
                         songObj.put("payed", 0)
                         songObj.remove("freeTrialInfo")
-                        if (proxySong.has("br")) songObj.put("br", proxySong.optInt("br"))
-                        if (proxySong.has("size")) songObj.put("size", proxySong.optInt("size"))
-                        if (proxySong.has("md5")) songObj.put("md5", proxySong.optString("md5"))
-                        if (proxySong.has("type")) songObj.put("type", proxySong.optString("type"))
-                        if (proxySong.has("level")) songObj.put("level", proxySong.optString("level"))
-                        if (proxySong.has("encodeType")) songObj.put("encodeType", proxySong.optString("encodeType"))
+                        // 本地会员：清洗试听/免费听字段，避免播放页显示“正在试听”
+                        if (LocalVipHelper.isEnabled()) {
+                            LocalVipHelper.sanitizeSongUrlInfo(songObj)
+                        }
+                        // 仅复制代理返回的非空字段，避免 null/空串覆盖原响应字段（level 被置空会显示“标准音质”）
+                        if (proxySong.optInt("br", 0) > 0) songObj.put("br", proxySong.optInt("br"))
+                        if (proxySong.optInt("size", 0) > 0) songObj.put("size", proxySong.optInt("size"))
+                        if (proxySong.optString("md5", "").isNotEmpty()) songObj.put("md5", proxySong.optString("md5"))
+                        if (proxySong.optString("type", "").isNotEmpty()) songObj.put("type", proxySong.optString("type"))
+                        if (proxySong.optString("level", "").isNotEmpty()) songObj.put("level", proxySong.optString("level"))
+                        if (proxySong.optString("encodeType", "").isNotEmpty()) songObj.put("encodeType", proxySong.optString("encodeType"))
                         dataArray.put(j, songObj)
                         replacedCount++
                         LogUtils.d("EAPIHook: [$modeTag] 歌曲ID=$proxySongId 替换成功")

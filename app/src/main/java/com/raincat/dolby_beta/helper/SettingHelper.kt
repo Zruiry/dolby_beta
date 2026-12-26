@@ -65,7 +65,7 @@ class SettingHelper private constructor(context: Context) {
 
         @JvmField val proxy_original_key = "β_proxy_original_key"
         @JvmField val proxy_original_title = "音源顺序（空格隔开）"
-        @JvmField val proxy_original_default = "kuwo pyncmd"
+        @JvmField val proxy_original_default = "kuwo migu pyncmd"
 
         @JvmField val proxy_cover_title = "重新释放脚本"
         @JvmField val proxy_cover_sub = "当更新后或者发现UnblockNeteaseMusic运行不正常时可尝试重新释放脚本"
@@ -90,6 +90,10 @@ class SettingHelper private constructor(context: Context) {
         @JvmField val beauty_ad_key = "β_beauty_ad_key"
         @JvmField val beauty_ad_title = "去广告"
         @JvmField val beauty_ad_sub = "拦截开屏广告与评论区插入广告等"
+
+        @JvmField val beauty_vip_key = "β_beauty_vip_key"
+        @JvmField val beauty_vip_title = "本地会员"
+        @JvmField val beauty_vip_sub = "在“我的”与侧边栏显示黑胶SVIP最高等级，并解锁部分本地会员权益"
 
         @Volatile
         private var instance: SettingHelper? = null
@@ -133,6 +137,8 @@ class SettingHelper private constructor(context: Context) {
         settingMap[beauty_tab_hide_key] = sharedPreferences.getBoolean(beauty_tab_hide_key, false)
         // 去广告默认启用
         settingMap[beauty_ad_key] = sharedPreferences.getBoolean(beauty_ad_key, true)
+        // 本地会员默认启用
+        settingMap[beauty_vip_key] = sharedPreferences.getBoolean(beauty_vip_key, true)
     }
 
     fun setSetting(key: String, value: Boolean) {
@@ -164,6 +170,7 @@ class SettingHelper private constructor(context: Context) {
         deleteSetting(beauty_follow_dark_key)
         deleteSetting(beauty_tab_hide_key)
         deleteSetting(beauty_ad_key)
+        deleteSetting(beauty_vip_key)
         // 输入类配置（代理服务器/端口/Cookie/音源顺序）
         deleteSetting(http_proxy_key)
         deleteSetting(proxy_port_key)
@@ -188,6 +195,7 @@ class SettingHelper private constructor(context: Context) {
         settingMap[beauty_follow_dark_key] = true
         settingMap[beauty_tab_hide_key] = false
         settingMap[beauty_ad_key] = true
+        settingMap[beauty_vip_key] = true
     }
 
     // ==================== 音源代理相关 ====================

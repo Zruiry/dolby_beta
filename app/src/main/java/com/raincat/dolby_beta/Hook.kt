@@ -23,6 +23,7 @@ import com.raincat.dolby_beta.hook.AdRemoveHook
 import com.raincat.dolby_beta.hook.BeautyHook
 import com.raincat.dolby_beta.hook.CdnHook
 import com.raincat.dolby_beta.hook.EAPIHook
+import com.raincat.dolby_beta.hook.LocalVipHook
 import com.raincat.dolby_beta.hook.ProxyHook
 import com.raincat.dolby_beta.hook.SettingHook
 import com.raincat.dolby_beta.utils.LogUtils
@@ -77,6 +78,8 @@ class Hook(
             // 此时OkHttpClient还未构建，hook addInterceptor能在cronet拦截器添加前生效
             // SongPrivilege hook不依赖主开关，提前到attachBaseContext阶段避免无版权弹窗
             EAPIHook.hookSongPrivilege(module, context)
+            // 本地会员：UserPrivilege/SongPrivilege/ResourcePrivilege Hook（内部实时判断开关）
+            LocalVipHook(module, context)
 
             if (SettingHelper.getInstance().getSetting(SettingHelper.master_key)) {
                 ProxyHook(module, context, false)
@@ -131,7 +134,7 @@ class Hook(
         if (isEarly) {
             // attachBaseContext阶段：SongPrivilege hook不依赖主开关，提前避免无版权弹窗
             EAPIHook.hookSongPrivilege(module, context)
-
+            LocalVipHook(module, context)
             if (SettingHelper.getInstance().getSetting(SettingHelper.master_key)) {
                 ProxyHook(module, context, true)
                 LogUtils.i("Hook: 播放进程[attachBaseContext] ProxyHook初始化完成")

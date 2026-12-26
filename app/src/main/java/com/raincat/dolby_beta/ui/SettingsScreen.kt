@@ -764,6 +764,13 @@ private fun BeautyScreen(colors: DolbyColors, onBack: () -> Unit) {
         adEnabled = new
         SettingHelper.getInstance().setSetting(SettingHelper.beauty_ad_key, new)
     }
+    var localVipEnabled by remember {
+        mutableStateOf(SettingHelper.getInstance().getSetting(SettingHelper.beauty_vip_key))
+    }
+    val setLocalVip = { new: Boolean ->
+        localVipEnabled = new
+        SettingHelper.getInstance().setSetting(SettingHelper.beauty_vip_key, new)
+    }
 
     SectionLabel("美化", colors)
     GroupCard(colors) {
@@ -780,6 +787,14 @@ private fun BeautyScreen(colors: DolbyColors, onBack: () -> Unit) {
             SettingHelper.beauty_ad_sub,
             adEnabled,
             setAd,
+            colors,
+        )
+        CardDivider(colors)
+        SwitchItem(
+            SettingHelper.beauty_vip_title,
+            SettingHelper.beauty_vip_sub,
+            localVipEnabled,
+            setLocalVip,
             colors,
         )
     }

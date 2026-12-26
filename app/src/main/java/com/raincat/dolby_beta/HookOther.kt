@@ -21,6 +21,7 @@ import com.raincat.dolby_beta.hook.AdRemoveHook
 import com.raincat.dolby_beta.hook.BeautyHook
 import com.raincat.dolby_beta.hook.CdnHook
 import com.raincat.dolby_beta.hook.EAPIHook
+import com.raincat.dolby_beta.hook.LocalVipHook
 import com.raincat.dolby_beta.hook.ProxyHook
 import com.raincat.dolby_beta.hook.SettingHook
 import com.raincat.dolby_beta.utils.LogUtils
@@ -66,6 +67,7 @@ class HookOther(
         if (isEarly) {
             // SongPrivilege hook不依赖主开关，提前到attachBaseContext阶段避免无版权弹窗
             EAPIHook.hookSongPrivilege(module, context)
+            LocalVipHook(module, context)
 
             if (SettingHelper.getInstance().getSetting(SettingHelper.master_key)) {
                 ProxyHook(module, context, false)
@@ -129,6 +131,7 @@ class HookOther(
     private fun initPlayProcess(module: XposedModule, context: Context, versionCode: Int, isEarly: Boolean) {
         if (isEarly) {
             EAPIHook.hookSongPrivilege(module, context)
+            LocalVipHook(module, context)
 
             if (SettingHelper.getInstance().getSetting(SettingHelper.master_key)) {
                 ProxyHook(module, context, true)

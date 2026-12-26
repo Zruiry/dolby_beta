@@ -48,6 +48,10 @@ object EAPIHelper {
                     dataObj.remove("freeTrialInfo")
                     modified = true
                 }
+                // 本地会员：清洗试听/免费听字段（即使 URL 可播放也确保不进入试听流程）
+                if (LocalVipHelper.isEnabled() && LocalVipHelper.sanitizeSongUrlInfo(dataObj)) {
+                    modified = true
+                }
             }
             if (modified) jsonObject.toString() else null
         } catch (e: Exception) {
