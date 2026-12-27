@@ -25,6 +25,10 @@ import org.json.JSONObject
 import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.net.ConnectException
+import java.net.HttpURLConnection
+import java.security.MessageDigest
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.net.InetSocketAddress
 import java.net.Proxy
@@ -42,6 +46,12 @@ class EAPIHook(private val module: XposedModule, private val appContext: Context
     companion object {
         /** cronet异常是否已记录过（避免日志刷屏） */
         private val cronetErrorLogged = AtomicBoolean(false)
+
+        /** 远程文件 MD5 缓存上限（超出后清空重建） */
+        private const val REMOTE_MD5_CACHE_LIMIT = 200
+
+        /** 远程文件 MD5 缓存（key=host+path，同一文件不重复下载计算） */
+        private val remoteMd5Cache = ConcurrentHashMap<String, String>()
 
         /**
          * Hook SongPrivilege的权限设置方法
@@ -164,6 +174,62 @@ class EAPIHook(private val module: XposedModule, private val appContext: Context
                 clazz = clazz.superclass
             }
             throw NoSuchMethodException("$methodName with ${args.size} args in ${obj.javaClass.name}")
+        }
+
+        /**
+         * 计算远程音频文件的真实 MD5（用于下载地址响应）
+         *
+         * 第三方音源返回的 md5 字段与实际文件不一致（实测咪咕不符），客户端下载后会校验
+         * 文件 md5 并判定下载失败，同时用 md5 作为下载缓存文件名，因此下载地址响应必须
+         * 回填真实文件 md5。结果按 host+path 缓存，同一文件只下载计算一次。
+         *
+         * @param urlStr 音频文件地址
+         * @return 32 位小写 MD5；地址非法或下载失败返回 null
+         */
+        @JvmStatic
+        fun fetchRemoteFileMd5(urlStr: String): String? {
+            if (!urlStr.startsWith("http://") && !urlStr.startsWith("https://")) return null
+            val cacheKey = try {
+                val uri = Uri.parse(urlStr)
+                "${uri.host}${uri.path}"
+            } catch (_: Exception) {
+                urlStr
+            }
+            remoteMd5Cache[cacheKey]?.let { return it }
+            var conn: HttpURLConnection? = null
+            try {
+                conn = URL(urlStr).openConnection() as? HttpURLConnection ?: return null
+                conn.connectTimeout = 3000
+                conn.readTimeout = 15000
+                conn.instanceFollowRedirects = true
+                val responseCode = conn.responseCode
+                if (responseCode != HttpURLConnection.HTTP_OK) {
+                    LogUtils.w("EAPIHook: 计算音频文件MD5失败 - HTTP $responseCode")
+                    return null
+                }
+                conn.inputStream.use { input ->
+                    val digest = MessageDigest.getInstance("MD5")
+                    val buffer = ByteArray(8192)
+                    while (true) {
+                        val len = input.read(buffer)
+                        if (len <= 0) break
+                        digest.update(buffer, 0, len)
+                    }
+                    val md5 = digest.digest().joinToString("") {
+                        String.format(Locale.ROOT, "%02x", it.toInt() and 0xFF)
+                    }
+                    if (remoteMd5Cache.size >= REMOTE_MD5_CACHE_LIMIT) {
+                        remoteMd5Cache.clear()
+                    }
+                    remoteMd5Cache[cacheKey] = md5
+                    return md5
+                }
+            } catch (e: Exception) {
+                LogUtils.w("EAPIHook: 计算音频文件MD5失败 - ${e.message}")
+                return null
+            } finally {
+                conn?.disconnect()
+            }
         }
 
         /**
@@ -554,25 +620,80 @@ class EAPIHook(private val module: XposedModule, private val appContext: Context
             // 正常可播放的歌曲（含真实会员歌曲）不送代理；替换失败保持原响应，不删除试听标记
             return handlePlayerUrlResponse(original, paramsMap, path, proxyActive)
         } else if (path.contains("song/enhance/download/url")) {
-            val jsonObject = JSONObject(original)
-            val obj = jsonObject.getJSONObject("data")
-            val array = JSONArray().put(obj)
-            jsonObject.put("data", array)
-            val modified = EAPIHelper.modifyPlayer(jsonObject.toString())
-            if (modified != null) {
-                val result = modified.replace("[", "").replace("]", "")
-                if (proxyActive) {
-                    // 下载地址同样按需走代理替换（data 是单对象，统一成数组后复用播放地址处理逻辑）
-                    val handled = handlePlayerUrlResponse(jsonObject.toString(), paramsMap, path, proxyActive)
-                    if (handled != null) return handled.replace("[", "").replace("]", "")
-                }
-                return result
-            }
-            return null
+            // 下载地址处理：data 为单对象，包装成数组后复用播放地址逻辑，最后还原为单对象
+            return handleDownloadUrlResponse(original, paramsMap, path, proxyActive)
         } else if (path.contains("batch")) {
             return processBatchResponse(original)
         }
         return null
+    }
+
+    /**
+     * 处理下载地址响应
+     *
+     * 下载接口（/xeapi/song/enhance/download/url/v1）的 data 为单对象，先包装成数组以复用
+     * 播放地址的本地会员清洗与音源代理替换逻辑，处理完成后再还原为单对象返回。
+     *
+     * 注意：第三方音源返回的 md5 与实际文件不一致（实测咪咕 MP3 响应 md5 与下载文件 md5 不符），
+     * 客户端下载后会校验文件 md5 并判定下载失败，同时用 md5 作为下载缓存文件名（为空时路径
+     * 退化为目录直接报错），因此代理替换成功后需回填真实文件 md5。
+     *
+     * @return 改写后的响应；无需改写或改写失败返回 null（调用方沿用原始响应）
+     */
+    private fun handleDownloadUrlResponse(
+        original: String,
+        paramsMap: LinkedHashMap<String, String>,
+        path: String,
+        proxyActive: Boolean
+    ): String? {
+        val wrapped = try {
+            JSONObject(original)
+        } catch (e: Exception) {
+            LogUtils.w("EAPIHook: 解析下载响应失败 - ${e.message}")
+            return null
+        }
+        val dataObj = wrapped.optJSONObject("data") ?: return null
+        wrapped.put("data", JSONArray().put(dataObj))
+
+        // 1) 本地会员：清洗试听/付费字段
+        var handledJson: String? = EAPIHelper.modifyPlayer(wrapped.toString())
+
+        // 2) 音源代理：无下载地址的歌曲（code 非 200 / url 为空）走代理替换
+        var replacedByProxy = false
+        if (proxyActive) {
+            val replaced = handlePlayerUrlResponse(wrapped.toString(), paramsMap, path, proxyActive)
+            if (replaced != null) {
+                handledJson = replaced
+                replacedByProxy = true
+            }
+        }
+        if (handledJson == null) return null
+
+        // 3) data 数组还原为单对象（不能再用字符串 replace 去括号，会破坏响应中的其他数组字段）
+        val resultJson = try {
+            JSONObject(handledJson)
+        } catch (e: Exception) {
+            LogUtils.w("EAPIHook: 解析下载改写响应失败 - ${e.message}")
+            return null
+        }
+        val resultArray = resultJson.optJSONArray("data") ?: return null
+        if (resultArray.length() == 0) return null
+        val resultObj = resultArray.optJSONObject(0) ?: return null
+        if (replacedByProxy) {
+            // 第三方音源的 md5 与实际文件不一致（实测咪咕不符），客户端下载后会按 md5 校验
+            // 并判定下载失败，且会用 md5 作为下载缓存文件名（为空时路径退化为目录），
+            // 因此回填真实文件 md5
+            val realMd5 = fetchRemoteFileMd5(jsonText(resultObj, "url"))
+            if (!realMd5.isNullOrEmpty()) {
+                resultObj.put("md5", realMd5)
+            }
+            resultJson.put("data", resultObj)
+            val finalJson = resultJson.toString()
+            LogUtils.i("EAPIHook: 下载地址替换成功 path=$path id=${resultObj.optLong("id", 0)} br=${resultObj.optInt("br", 0)} md5=${jsonText(resultObj, "md5")}")
+            return finalJson
+        }
+        resultJson.put("data", resultObj)
+        return resultJson.toString()
     }
 
     /**

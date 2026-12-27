@@ -86,6 +86,13 @@ Hook / HookOther (初始化入口)
    - **`/xeapi/` 请求参数新加密读不到**：`EApiHookHelper.getRequestParams()` 对 xeapi 请求返回 `{}`（新加密 B/R + x-encr-sskey 会话密钥），EAPIHook 中 `level` 一直回落到默认 `exhigh`（仅用于日志/代理请求参数，脚本端 match 不依赖 level）。若后续要精确 level 需适配新加密。
    - **真会员对照**：代理脚本 `tryMatch` 只在 `code!=200 || 无 url || freeTrialInfo || br<MIN_BR` 时匹配替换；真会员有效 URL 不会被替换（模块侧按需代理进一步保证）。
    - **超时**：`requestProxyForSongUrl` 为 connectTimeout 3s / readTimeout 10s（本地连接失败快速失败，不拖慢播放）。
+5. **下载（会员音质）失败修复（EAPIHook.handleDownloadUrlResponse / fetchRemoteFileMd5，2026-12-28）**: 下载走 `/xeapi/song/enhance/download/url/v1`，响应 `data` 为**单对象**（无版权/VIP 歌曲返回 `code=-105`、`url=null`、`md5=null`）。
+   - 旧实现把 data 包成数组交给 `modifyPlayer` + `handlePlayerUrlResponse` 后用字符串 `replace("[","")` 去括号还原，且未处理 md5，实测下载必失败（三个错误依次暴露）：
+     1. `Download file md5 error: 1e68794a…, f9618b0a…`：第三方音源（咪咕）返回的 `md5` 字段与实际文件不一致（两次请求 md5 还不同；同一文件真实 md5 恒为 `f9618b0a…`，响应头无 Content-MD5）
+     2. 把 md5 键删除 → `org.json.JSONException: No value for md5`（客户端用 `getString("md5")` 强取）
+     3. 把 md5 置空串 → `FileNotFoundException: /storage/emulated/0/Android/data/<pkg>/cache/Cache/Download: open failed: EISDIR (Is a directory)`（客户端用 md5 作下载缓存文件名，空值路径退化为目录）→ UI 显示「下载失败，SD卡写入失败」
+   - **修复**：新增 `handleDownloadUrlResponse()`（JSON 解析还原单对象，不再字符串去括号）；代理替换成功后用 `fetchRemoteFileMd5(url)` 流式下载该音频计算真实 MD5 并回填响应 `md5`（按 host+path 缓存于 `remoteMd5Cache`，上限 200，connect 3s / read 15s，非 HTTP 200 或失败返回 null 保留原 md5）
+   - **实测（9.6.48）**：下载《知我》（1394167216，超清母带）→ 日志 `下载地址替换成功 … md5=f9618b0acaaddb6fd6ba447c8fcbd6a1` → 缓存文件 `cache/Cache/Download/f9618b0a…` 重命名为 `/storage/emulated/0/Download/netease/cloudmusic/Music/国风堂 哦漏 - 知我.mp3`（写入封面元数据并进媒体库），「本地-单曲」列表出现该歌；首次响应 2.2s、md5 缓存命中后 0.36s
 
 ### 酷我「音源已过期」提示音 + 误匹配修复（server 仓库 dev 分支）
 
