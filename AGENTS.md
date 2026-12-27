@@ -79,12 +79,15 @@ Hook / HookOther (初始化入口)
 2. **EAPIHook**: 拦截 EAPI 加密接口的 HTTP 响应
    - 旧版: Hook `HttpResponse.getResultMethod()` 修改响应内容
    - 新版(9.5.30+): Hook EAPI 解密拦截器（`interceptor.s`）的 `intercept()` 方法，通过返回类型校验排除 cronet 等非标准拦截器
-3. **EAPIHelper.modifyPlayer()**: 仅修改无版权/付费歌曲（URL为空或code非200）的 `fee`/`flag`/`payed` 字段，不影响正常可播放歌曲
-4. **replaceEmptyUrlWithProxy()**: 当原始 URL 为空时，从第三方音源获取播放 URL 替换
-   - 通过 HTTP Proxy 请求代理服务器（UnblockNeteaseMusic），返回 `/package/{base64}/{songId}.{ext}` 格式 URL，再解码
+3. **EAPIHook.handlePlayerUrlResponse / collectNeedReplaceIds()（按需走代理，2026-12-27）**: 播放地址响应只对「需要替换」的歌曲请求代理——无 `url` / `code` 非 200 / 有 `freeTrialInfo`（试听）/ `br < MIN_BR`（音质优先时 256000，否则 96000）；云盘歌曲跳过。正常可播放的歌曲（含真实会员歌曲）不送代理，避免被误替换或多余等待（此前是对所有非云盘歌曲都送代理，且无条件 `flag=0`）。**替换成功才**清除 `fee/flag/payed`、移除试听字段并写回新 `url/br/size/md5/type/level/encodeType`；替换失败返回 null 保持原始响应（不删试听标记，App 仍按试听处理）
+4. **player/url 响应合并（EAPIHook.replaceUrlsWithProxy / applyReplacedSong）**: 通过 HTTP Proxy 请求代理服务器（UnblockNeteaseMusic），返回 `/package/{base64}/{songId}.{ext}` 格式 URL，再解码
    - **注意**：代理服务器的 `crypto.base64.encode` 会把 `+`→`-`、`/`→`_`（URL-safe Base64），因此解码必须用 `Base64.URL_SAFE`（或两种表互作回退）。用 `Base64.DEFAULT` 会抛 `bad base-64`，URL 原样保留为 `/package/...` 交给播放器，而直连该路径只返回 43 字节 JSON（非音频），表现为**歌曲无限缓冲、加载不出来**。`decodePackageUrl` 取 base64 段也必须用 `lastIndexOf('/')`（其后为 `{songId}.{ext}`），不能用 `indexOf('/')`。
+   - **试听 30 秒截断修复（2026-12-27 实测）**：非会员播放 VIP 歌曲时服务端只给 128k 试听片段（`time` 20~35 秒、`freeTrialInfo` 标试听，`level=standard`）；代理替换为第三方完整音频后必须把响应 `time` 按 `size*8000/br` 重新估算（否则仍是试听时长），并清掉 `freeTrialInfo` 等字段，才能完整播放（实测《玫瑰花的葬礼》04:20 / 《素颜》03:58 可播完；播放器 `max` 为完整时长）。替换失败保持原响应不动。
+   - **`/xeapi/` 请求参数新加密读不到**：`EApiHookHelper.getRequestParams()` 对 xeapi 请求返回 `{}`（新加密 B/R + x-encr-sskey 会话密钥），EAPIHook 中 `level` 一直回落到默认 `exhigh`（仅用于日志/代理请求参数，脚本端 match 不依赖 level）。若后续要精确 level 需适配新加密。
+   - **真会员对照**：代理脚本 `tryMatch` 只在 `code!=200 || 无 url || freeTrialInfo || br<MIN_BR` 时匹配替换；真会员有效 URL 不会被替换（模块侧按需代理进一步保证）。
+   - **超时**：`requestProxyForSongUrl` 为 connectTimeout 3s / readTimeout 10s（本地连接失败快速失败，不拖慢播放）。
 
-### 酷我「音源已过期」提示音 + 误匹配修复（unblock-patch）
+### 酷我「音源已过期」提示音 + 误匹配修复（server 仓库 dev 分支）
 
 **现象 1**：播放某些无版权/付费歌曲时，听到的不是歌曲，而是约 6 秒的“酷我音源已过期”语音（EAPI 响应里 `size` 仅 252992，而 `br=320000`，与 `time` 时长明显不符）。
 
@@ -95,14 +98,20 @@ Hook / HookOther (初始化入口)
 - 原 `select` 仅按“时长 ±5s + 前 5 条”匹配，匹配不到就直接兜底 `list[0]`，且完全不校验歌手；原曲不在酷我库时就会把同名翻唱/山寨曲当结果返回
 - `kuwo` 的 `search.kuwo.cn` 结果相关性差；原曲不在酷我库时正确做法是判定无结果，让后续音源（咪咕）匹配
 
-**修复**（仓库根目录 `unblock-patch/`，匹配语义：按音源顺序先严格匹配「对应歌曲」，全部音源都没匹配到才宽松兜底取首条）：
-- `kuwo.js`：`track()` 识别 `type=1` 并 reject；`check()` 的候选只保留「时长接近（±5s）或歌手匹配（名称归一化后互相包含）」的结果，排序为「歌手匹配 > 时长更接近 > 原顺序」，最多尝试 3 条；无合格候选时 reject（不再兜底 `list[0]`）；宽松模式（`info.loose`）才按搜索原顺序取前 3 条
-- `migu.js`：搜索结果无时长字段，严格模式按歌手名匹配，无匹配则 reject；宽松模式取首条
+**修复**（脚本仓库 `Zruiry/server` 的 `dev` 分支；`enhanced` 分支保持与上游同步，本项目不再在本地打补丁；匹配语义：按音源顺序先严格匹配「对应歌曲」，全部音源都没匹配到才宽松兜底）：
+- `select.js`（统一打分匹配器，替换上游 `src/provider/select.js` 与 bundle 模块 9147，所有音源共用）：①歌名——候选主标题（去括号归一化）与目标歌名/`alias` 主标题一致或全名一致；②版本——从歌名、专辑名、咪咕 `tags` 抽取版本标签（live/dj/伴奏/翻唱/短片段/变速，以及歌名括号内未归类的「xx版」如男版/宿命版），目标与候选标签集合必须一致（Live 只配 Live，原版不配 DJ/Live/伴奏；DJ 各版之间不互斥）；③歌手——有歌手信息时至少一名歌手互含，有歌手信息但完全不匹配（同名翻唱/不同歌手）直接剔除；④时长——>10s 视为不同版本剔除（严格模式），≤2s/≤5s/≤10s 分级加分；⑤专辑名一致/包含、全名一致加分；按总分排序取最优，无合格候选返回 undefined（音源 reject 交给下一源）；`info.loose` 宽松兜底只放宽时长（版本与歌手仍严格，避免用 DJ/Live/伴奏等其他版本顶替原版），仍要求歌名+歌手
+- `kuwo.js`：`track()` 识别 `type=1` 并 reject；`check()` 改为 `select.rank(list, info).slice(0,3)` 逐个尝试（可能有无版权提示音），无合格候选 reject
+- `migu.js`：`format` 保留 `tags`（Live版/录音室版/翻唱…）供版本判定，`check()` 改为 `select.rank(list, info)[0]`，无合格候选 reject
+- 其余音源（`qq`/`kugou`/`bodian`/`joox`/`bilibili`/`bilivideo`）均走上游 `select`，随 select 补丁统一生效；`kugou` format 补充 `artists`（`singername` 按「、」拆分），QQ 搜索条数 5→10
 - `match.js`：`FOLLOW_SOURCE_ORDER` 分支在严格匹配全部失败后，按音源顺序以 `info.loose=true` 再跑一轮兜底
-- `kuwo.min.js` / `migu.min.js` 与 match 兜底片段：同一逻辑的打包产物片段 —— 设备端未设 `DEVELOPMENT=true`，实际运行 `precompiled/app.js`（`src` 依赖 `pino`，脚本包内无 node_modules），两处都必须修补
-- `apply.js`：`node unblock-patch/apply.js <unblock-server-dir>` 应用补丁（已含补丁或上游片段变化时告警跳过，不阻塞构建）
-- 模块侧配合：`SettingHelper.proxy_original_default` 改为 `kuwo migu pyncmd`（酷我无合格结果时由咪咕兜底）；`ScriptHelper.getScriptCommand()` 增加 `FOLLOW_SOURCE_ORDER=true`，让音源按顺序串行尝试（不再 `Promise.any` 竞争）
-- CI：`android.yml` 克隆脚本仓库后执行 `node unblock-patch/apply.js server`；仓库内 `assets/UnblockNeteaseMusic.zip` 也已打入补丁供本地构建
+- 设备端未设 `DEVELOPMENT=true`，实际运行打包产物 `precompiled/app.js`（`src` 依赖 `pino`，脚本包内无 node_modules），因此 dev 分支同时提交了源码与打包产物两处修补
+- 模块侧配合：`SettingHelper.proxy_original_default` 改为 `kuwo migu kugou pyncmd`（酷我不可用时依次由咪咕/酷狗兜底；酷狗在好久不见案例中持有可行的金玟岐原版）；`ScriptHelper.getScriptCommand()` 增加 `FOLLOW_SOURCE_ORDER=true`，让音源按顺序串行尝试（不再 `Promise.any` 竞争）
+- CI：`android.yml` 执行 `git clone --depth=1 -b dev` 克隆脚本仓库 dev 分支打包为 assets zip（不再应用本地补丁）；仓库内 `assets/UnblockNeteaseMusic.zip` 同为 dev 分支打包产物供本地构建
+- **2026-12-27 修复**：`normalizeName` 原用 Unicode 属性正则 `/[^\p{L}\p{N}]/gu`，在设备 libnode（Node 16.15.1，V8 ICU 裁剪）下抛 `SyntaxError: Invalid regular expression`（kuwo/migu 匹配直接报错）；改为 `/[^\u4e00-\u9fa5a-z0-9]/g`（`kuwo.js`/`migu.js`/`kuwo.min.js`/`migu.min.js` 同步，版本 3548 `3.5.4.zr8` 触发设备端重新释放脚本）
+- **2026-12-27 修复（播放前等十几秒）**：设备端 libnode（Node 16）无 happy-eyeballs，系统 getaddrinfo 在部分网络（如本机 WiFi 到网易云 IPv4 不通）把不可达 IPv4 排前 → 代理请求等 10s 超时 → 替换失败且播放变慢。修复：入口 `app.js` 加 `dns.lookup` IPv6 优先补丁（标记 `DOLBY_IPV6_FIRST_PATCH`）；实测点歌→开播从 15s 降回 ~2s（版本 3549 `3.5.4.zr9`）
+- **2026-12-27 修复（同名 DJ/翻唱版误匹配）**：《千古》(阿兰) 配到酷我《千古 (DJ 阿乐版)》——候选全是「阿兰」→ 旧过滤 `时长接近 || 歌手匹配` 全过筛，再按「时长最接近」选中了 229s 的 DJ 版（而非 201s 原曲）。修复：新增 `baseName`（去括号主标题）与 `isNameMatched`（主标题一致或全名互含），并加版本词黑名单（dj/remix/live/伴奏/翻唱/纯音乐/铃声/片段/剪辑/串烧/慢摇/现场，原曲名自身含则不限制）；kuwo 候选=`isNameMatched && (时长接近||歌手匹配)`，migu=`isNameMatched && 歌手匹配`（min 同步，版本 3550/3551 触发重释放）。实测《千古》→ 酷我无合格候选后落到 pyncmd 的网易云官方 320k（size 10228550 = 官方 hMusic）；《爱殇》仍为酷我 320k `M800004IF5qE1Xp8ZU`
+- **2026-12-27 统一匹配器（全部音源）**：原补丁只覆盖酷我/咪咕，QQ/酷狗/bodian/joox/bilibili 仍用上游 `select`（前 5 条时长 ±5s，否则 `list[0]`，不校验歌手/版本），且酷我/咪咕旧逻辑存在反向漏判（目标 Live 配到录音室版）、歌手不匹配可能入选、loose 兜底取首条。改为统一打分匹配器（`src/provider/select.js` + bundle 模块 9147，全部 provider 共用）；酷我/咪咕改用 `select.rank`；酷狗补 `artists`；QQ 搜索条数 5→10。实测（真实接口）：酷我/咪咕/酷狗/QQ《晴天》原版→原版、Live→Live、DJ版→DJ版（QQ 无 DJ 版时严格失败）；《素颜》原版→许嵩/何曼婷 238s；《爱殇》原版→小时姑娘 304s（阿YueYue 翻唱被歌手校验剔除）；《玫瑰花的葬礼》→许嵩 258/260s；源码版与压缩版结果一致（版本 3552 `3.5.4.zr12` 触发重释放）
+- **2026-12-27 修复（宽松兜底不再放宽版本）**：《好久不见》(金玟岐，网易云 29095462 / 158s) 被匹配成酷我《好久不见 (DJ 骁云版)》92s —— 酷我原版（id 296034021）`convert_url2` 返回 `type=1` 提示音不可用，严格匹配全失败（咪咕无该歌手、pyncmd 返回 521），宽松兜底因 `isVersionMatched` 在 loose 下直接返回 true，把 DJ 版当成候选。修复：`select.js`/`select.min.js` 删除 loose 跳过版本判定的分支，宽松兜底只放宽时长（>10s 不再剔除），版本与歌手仍严格；源里没有对应版本时不替换（保留原响应）。本地复现 `match(29095462, ['kuwo','migu','pyncmd'])` 由返回酷我 DJ 版变为 `No audioData!`（不替换）；回归用例（晴天/素颜/爱殇/好久不见 × 酷我/咪咕/酷狗/QQ）严格与宽松均只选中对应版本，源码与压缩版差异 0（版本 3553 `3.5.4.zr13` 触发重释放）；同时把默认音源顺序改为 `kuwo migu kugou pyncmd`（版本 3554 `3.5.4.zr14`），酷狗可提供金玟岐原版 158s
 
 **实测**：`爱殇 (电视剧《东宫》插曲)` → 酷我原唱 320k（`trackmedia/M800004IF5qE1Xp8ZU`）；`知我`（1394167216，原曲不在酷我库）→ 酷我 reject，咪咕返回原唱（`freetyst.nf.migu.cn`，size 4438519、time 277321）；`心如止水`/`孤勇者`/`泡沫` 等仍正常匹配。
 
@@ -148,7 +157,7 @@ app/src/main/java/com/raincat/dolby_beta/
 │
 ├── hook/                    # Hook 实现层
 │   ├── common/HookKit.kt    # 通用反射/Hook 工具（findClass/findMethod/字段读写/返回固定值/布尔决策true/void置空）
-│   ├── AdRemoveHook.kt      # 去广告 Hook（OkHttpClient.newCall URL 黑洞拦截 + 旧开屏 + 清理本地广告缓存）
+│   ├── AdRemoveHook.kt      # 去广告 Hook（开屏广告根判定 + OkHttpClient.newCall URL 黑洞拦截 + 旧开屏 + 清理本地广告缓存）
 │   ├── BeautyHook.kt        # 美化设置 Hook（精简Tab）
 │   ├── CdnHook.kt           # CDN 缓存策略 Hook
 │   ├── EAPIHook.kt          # EAPI 加密接口拦截（核心 Hook，含 hookSongPrivilege）
@@ -168,9 +177,10 @@ app/src/main/java/com/raincat/dolby_beta/
     └── SettingsScreen.kt    # 设置弹窗全部 UI（深浅色配色/分组卡片/开关行/导航行/输入行/子页面导航/操作栏；子页面时主卡片盖半透明遮罩突出层级）
 ```
 
-仓库根目录（音源脚本相关）：
-- `unblock-patch/`：UnblockNeteaseMusic 脚本补丁（`kuwo.js`/`migu.js` 源码、`kuwo.min.js`/`migu.min.js` 打包片段、`apply.js` 应用器），CI 与本地构建共用
-- `app/src/main/assets/UnblockNeteaseMusic.zip`：已打补丁的脚本包（模块启动时释放到设备）
+音源脚本（`Zruiry/server` 仓库，位于本项目同级目录 `../server`）：
+- `enhanced` 分支：跟随上游 `UnblockNeteaseMusic/server`，仅用于同步上游更新
+- `dev` 分支：承载全部音源修补（统一匹配器、酷我提示音识别、酷狗歌手字段、QQ 搜索条数、match 兜底、IPv6 优先），源码与 `precompiled/app.js` 同步修改
+- `app/src/main/assets/UnblockNeteaseMusic.zip`：dev 分支打包产物（模块启动时释放到设备），CI 与本地构建均使用 dev 分支
 
 
 ## 关键设计决策
@@ -192,6 +202,15 @@ module.hook(method).intercept(object : XposedInterface.Hooker {
 
 ### 去广告（9.5.81 实测要点）
 
+- **开屏广告根判定（9.5.90 新增，根治「启动页广告」）**：
+  - **根因（此前开屏广告一直未去掉）**：9.5.90 的启动页（loading）广告由广告模块自建 OkHttpClient 请求 `POST /eapi/ad/loading/current`（`com.netease.cloudmusic.module.ad.b.b0`，类名未混淆），**不经过**主 EAPI 解密拦截器 `com.netease.cloudmusic.network.interceptor.s`（EAPIHook 的响应剥离拦不到）；而 AdRemoveHook 的 URL 黑洞规则把 `/eapi/ad/` 数据接口放行（原以为交给 EAPIHook 剥离）→ 广告数据照常拿到并展示（`ad_boot_cache.xml` 的 `exposure_date_count` 持续增长）
+  - **修复（根本方案，不再逐路径拦截）**：Hook 广告总判定 `shouldRequestLoadingAdV2`（9.5.90 混淆为 `ff0.i#t()`，9.6.48 为 `ld0.h#u()`，逻辑 `!isVip || configOpened`）返回 false → 走官方「VIP 不请求开屏广告」路径（不请求、不展示、直接进主页）。调用方：冷启动 T/C 两组判定（`r60.l.x`、`LoadingManager.k0`）、热启动/回前台（`LoadingAdManager.H`，`!ff0.i.t()` 直接 return）、广告预取开关（`module.ad.b$l/$m`）——一处关闭覆盖冷启动开屏/热启动/预取
+  - **混淆方法定位（跨版本）**：按方法体内日志文案特征串 `shouldRequestLoadingAdV2` 用 dexlib2 扫描定位（9.5.90 命中 `ff0.i#t()`，9.6.48 命中 `ld0.h#u()`，无参静态 boolean），见 `AdRemoveHook.locateLoadingAdJudgeMethod`；**不要用 `DexFileFactory.loadDexContainer`**（其 `dexEntryNames` 在手机上耗时 ~2.5s），用 `ZipFile` 列 `classes*.dex` + `loadDexEntry` 逐个解析，先字符串池筛 dex 再只扫命中 dex 的方法指令；各 dex 并行扫描（`SCAN_THREAD_COUNT=2`，实测 925~1244ms 与串行 984ms 相当：瓶颈在 dex inflate，并行无显著收益，主要收益来自下面的提前预扫描）
+  - **缓存与预扫描**：定位结果按 APK 长度+修改时间缓存到内部 `filesDir`：`<app files>/ad-judge-<len>_<mtime>`（升级网易云自动失效重扫；兼容读取旧版外部 `getExternalFilesDir` 下的缓存并迁移）。`MainHook.onPackageReady`（比 attachBaseContext 更早，可拿到 `applicationInfo.sourceDir` / `dataDir+/files`）调 `AdRemoveHook.preloadScan`：有缓存直接返回（后续启动零扫描），无缓存才后台并行扫（扫描开始比 attachBaseContext 早 ~0.4~0.7s）；hook 安装带 `judgeHooked` 去重（onPackageReady 与 attachBaseContext 各调用一次）
+  - 由 `beauty_ad_key` 驱动（运行时判断，关闭时放行）
+  - **实测（9.5.90 / versionCode 9005090）**：首次无缓存冷启动日志「根判定 DEX 扫描完成 - 耗时=984ms, 定位=(ff0.i, t)」→「hook 成功」→「生效 - ff0.i#t 返回 false」；不再启动 `LoadingAdActivity`，`ad_boot_cache.xml` 的 `exposure_date_count`（此前当日 24 次）不再增加，启动正常进入主页
+  - **实测（9.6.48 / versionCode 9006048，清缓存模拟升级后首启 3 次）**：3 次启动 `exposure_date_count` 均不增（28 未变）、logcat 无 `LoadingAdActivity` 启动；首启（无缓存、含后台扫描）Displayed +4.0s vs 后续 +2.7~3.1s（扫描在 daemon 线程不阻塞主线程，差异属启动波动）；缓存 `ad-judge-142543883_1798341829148` 在首启写入（内容 `ld0.h / u`），第 2/3 次走缓存
+  - **风险**：若设备很慢导致「无缓存首启」的后台扫描晚于本次广告判定，升级后首次仍可能展示一次广告（后续启动无）；`onPackageReady` 预扫描已把该概率压到很低
 - **通用工具**：反射/Hook 复用逻辑在 `HookKit`（hook/common）
 - **核心方案（有效）**：EAPIHook 拦截广告**数据接口**响应并剥离广告字段，让接口保持 code 200 正常返回但广告为空——避免客户端因请求失败走**本地缓存兜底**导致广告仍显示。实测结构（9.5.81）：
   - `/xeapi/ad/loading/get`、`/xeapi/ad/loading/bidget`：顶层 `ads` JSONArray 广告列表 → 置空
@@ -199,7 +218,7 @@ module.hook(method).intercept(object : XposedInterface.Hooker {
   - `/xeapi/comment/feed/inserted/resources/combined`（评论"插入资源"，评论先加载、广告后异步插入）：`data.records` 为插入卡片列表 → 清空 records/count/offset
   - `comment/banner/get`：评论区顶部横幅 → data 置空
   - 由 `beauty_ad_key` 驱动，独立于音源代理开关（在拦截器中置于代理开关判断之前）
-- **素材 URL 黑洞（辅助兜底）**：AdRemoveHook hook `OkHttpClient.newCall` 拦截第三方广告素材 CDN——`iadmusicmat.music.126.net`（开屏图片/视频素材，`iad` 前缀即广告域名，属 music.126.net 但必须拦）、`ugdtimg.com`（腾讯优量汇/广点通）、`ossgw.alicdn.com`/`a1.alibabausercontent.com`（阿里）、`360buyimg.com`（京东）、`miaozhen.com`/`reachmax.cn` 等。**注意**：仅拦素材 URL 不够——网易云 Fresco 磁盘缓存（`/Android/data/<pkg>/files/Cache`，可达 6GB+）会让已缓存素材在 URL 黑洞下仍显示，故须配合上面数据接口剥离从源头阻断
+- **素材 URL 黑洞（辅助兜底）**：AdRemoveHook hook `OkHttpClient.newCall` 拦截第三方广告素材 CDN——`iadmusicmat.music.126.net`、`iadmatapk.nosdn.127.net`（开屏图片/视频素材，`iad` 前缀即广告域名，属 music.126.net 但必须拦）、`ugdtimg.com`（腾讯优量汇/广点通）、`ossgw.alicdn.com`/`a1.alibabausercontent.com`（阿里）、`360buyimg.com`（京东）、`miaozhen.com`/`reachmax.cn` 等。**注意**：仅拦素材 URL 不够——网易云 Fresco 磁盘缓存（`/Android/data/<pkg>/files/Cache`，可达 6GB+）会让已缓存素材在 URL 黑洞下仍显示，故须配合上面数据接口剥离从源头阻断
 - **旧开屏兜底**：`LoadingActivity`（findClassIfExists 保护）
 - **本地广告缓存清理**：启动异步删除 `/Android/data/<pkg>/cache/Ad`、`/netease/cloudmusic/Ad` 等（**不要**清空 `files/Cache`——正常图片缓存太大，删了影响体验；广告已由数据接口剥离阻断）
 - **避免的弯路**：不要对广告数据接口做 URL 黑洞（请求失败 → 客户端走本地缓存兜底展示旧广告，越拦越显示）

@@ -550,15 +550,9 @@ class EAPIHook(private val module: XposedModule, private val appContext: Context
                 && "1" == ExtraHelper.getExtraDate(ExtraHelper.SCRIPT_STATUS)
 
         if (path.contains("song/enhance/player/url")) {
-            val modified = EAPIHelper.modifyPlayer(original)
-            // 代理开启时，始终尝试通过代理替换音源
-            // - 无版权歌曲（URL为空/code非200）：modifyPlayer返回modified，代理替换URL
-            // - VIP歌曲（fee>0，有试听URL）：modifyPlayer对VIP也返回modified（fee改为0），但仍需通过代理获取完整播放URL
-            // - 响应数据为空（如cronet异常）：通过代理获取全部替换音源
-            if (proxyActive) {
-                return replaceEmptyUrlWithProxy(modified ?: original, paramsMap, path)
-            }
-            return modified
+            // 只对需要替换的歌曲（无 url / code 非 200 / 试听 / 低码率）走代理；
+            // 正常可播放的歌曲（含真实会员歌曲）不送代理；替换失败保持原响应，不删除试听标记
+            return handlePlayerUrlResponse(original, paramsMap, path, proxyActive)
         } else if (path.contains("song/enhance/download/url")) {
             val jsonObject = JSONObject(original)
             val obj = jsonObject.getJSONObject("data")
@@ -568,7 +562,9 @@ class EAPIHook(private val module: XposedModule, private val appContext: Context
             if (modified != null) {
                 val result = modified.replace("[", "").replace("]", "")
                 if (proxyActive) {
-                    return replaceEmptyUrlWithProxy(result, paramsMap, path)
+                    // 下载地址同样按需走代理替换（data 是单对象，统一成数组后复用播放地址处理逻辑）
+                    val handled = handlePlayerUrlResponse(jsonObject.toString(), paramsMap, path, proxyActive)
+                    if (handled != null) return handled.replace("[", "").replace("]", "")
                 }
                 return result
             }
@@ -580,47 +576,90 @@ class EAPIHook(private val module: XposedModule, private val appContext: Context
     }
 
     /**
-     * 检查音源响应中是否有空URL，如果有则通过代理服务器获取替换音源
-     * 当响应数据为空（如cronet异常）时，从请求参数中提取歌曲ID，通过代理获取全部替换音源
+     * 处理播放地址响应
+     *
+     * 只对需要替换的歌曲（无 url / code 非 200 / 试听 freeTrialInfo / 码率低于阈值）请求代理：
+     * - 正常可播放的歌曲（包括真实会员歌曲）不送代理，避免被误替换或多余等待
+     * - 只有替换成功才清除试听/付费字段并回写新地址，替换失败保留原始响应（App 仍按试听处理）
+     *
+     * @return 改写后的响应；无需改写或改写失败返回 null（调用方沿用原始响应）
      */
-    private fun replaceEmptyUrlWithProxy(
-        modified: String,
-        paramsMap: LinkedHashMap<String, String>, path: String
-    ): String {
+    private fun handlePlayerUrlResponse(
+        original: String,
+        paramsMap: LinkedHashMap<String, String>,
+        path: String,
+        proxyActive: Boolean
+    ): String? {
+        if (!proxyActive) return null
+        val responseJson = try {
+            JSONObject(original)
+        } catch (e: Exception) {
+            LogUtils.w("EAPIHook: 解析播放响应失败 - ${e.message}")
+            return null
+        }
+        val dataArray = responseJson.optJSONArray("data") ?: return null
+
+        // 响应 data 为空（如 cronet 异常）：从请求参数提取歌曲 ID 兜底
+        if (dataArray.length() == 0) {
+            val idsFromParams = extractSongIdsFromParams(paramsMap)
+            if (idsFromParams.isEmpty()) return null
+            LogUtils.d("EAPIHook: 响应为空，从请求参数提取歌曲ID: $idsFromParams")
+            return replaceUrlsWithProxy(responseJson, dataArray, idsFromParams.joinToString(","), paramsMap, path)
+        }
+
+        val needIds = collectNeedReplaceIds(dataArray)
+        if (needIds.isEmpty()) return null
+        return replaceUrlsWithProxy(responseJson, dataArray, needIds.joinToString(","), paramsMap, path)
+    }
+
+    /**
+     * 找出需要走音源代理替换的歌曲 ID（格式 歌曲ID_0）
+     * 条件与脚本端替换判定一致：无 url、code 非 200、存在 freeTrialInfo（试听）、码率低于 MIN_BR；
+     * 云盘歌曲与正常可播放歌曲（含真实会员歌曲）不返回。
+     */
+    private fun collectNeedReplaceIds(dataArray: JSONArray): MutableList<String> {
+        val setting = SettingHelper.getInstance()
+        val minBr = if (setting.getSetting(SettingHelper.proxy_priority_key)) 256000 else 96000
+        val ids = mutableListOf<String>()
+        for (i in 0 until dataArray.length()) {
+            val songObj = dataArray.optJSONObject(i) ?: continue
+            // 云盘歌曲跳过
+            if (songObj.optInt("flag", 0) and 0x8 != 0) continue
+            val songId = songObj.optLong("id", -1)
+            if (songId <= 0) continue
+            val url = jsonText(songObj, "url")
+            val code = songObj.optInt("code", -1)
+            val isTrial = songObj.optJSONObject("freeTrialInfo") != null
+            val br = songObj.optInt("br", 0)
+            if (code != 200 || url.isEmpty() || isTrial || br < minBr) {
+                ids.add("${songId}_0")
+            }
+        }
+        return ids
+    }
+
+    /** 读取 JSON 字段为字符串，null/缺失返回空串 */
+    private fun jsonText(obj: JSONObject, key: String): String {
+        if (obj.isNull(key)) return ""
+        val value = obj.optString(key, "")
+        return if (value == "null") "" else value
+    }
+
+    /**
+     * 通过代理服务器替换指定歌曲的播放地址并合并回原响应
+     *
+     * @param ids 需要替换的歌曲 ID（逗号分隔，格式 歌曲ID_0）
+     * @return 合并后的响应；未替换任何歌曲或失败返回 null
+     */
+    private fun replaceUrlsWithProxy(
+        responseJson: JSONObject,
+        dataArray: JSONArray,
+        ids: String,
+        paramsMap: LinkedHashMap<String, String>,
+        path: String
+    ): String? {
         try {
-            val responseJson = JSONObject(modified)
-            val dataArray = responseJson.optJSONArray("data") ?: return modified
-
-            // 收集需要通过代理替换音源的歌曲ID
-            // 参考master分支：对所有非云盘歌曲都尝试通过代理获取替换音源
-            // - 无版权歌曲：URL为空或code非200
-            // - VIP歌曲：URL非空但fee>0（仅有试听URL，无完整播放权限）。fee经modifyPlayer处理后已置0，但URL仍为试听URL
-            // 对所有非云盘歌曲统一收集，代理服务器会正确处理（正常歌曲不改动，VIP/无版权替换URL）
-            val emptyUrlIds = mutableListOf<String>()
-            for (i in 0 until dataArray.length()) {
-                val songObj = dataArray.optJSONObject(i) ?: continue
-                val flag = songObj.optInt("flag", 0)
-                // 云盘歌曲跳过
-                if (flag and 0x8 != 0) continue
-                val songId = songObj.optLong("id", -1)
-                if (songId > 0) emptyUrlIds.add("${songId}_0")
-            }
-
-            // 响应数据为空时（如cronet异常），从请求参数中提取歌曲ID
-            // 参考dev分支：看返回的歌曲是不是空，决定是不是需要替换
-            if (emptyUrlIds.isEmpty() && dataArray.length() == 0) {
-                val idsFromParams = extractSongIdsFromParams(paramsMap)
-                if (idsFromParams.isEmpty()) return modified
-                emptyUrlIds.addAll(idsFromParams)
-                LogUtils.d("EAPIHook: 响应为空，从请求参数提取歌曲ID: $emptyUrlIds")
-            }
-
-            if (emptyUrlIds.isEmpty()) return modified
-
-            val ids = emptyUrlIds.joinToString(",")
-
-            // 从请求参数中提取音质等级和编码类型
-            // EAPI请求的参数是加密的，需要通过EAPIHelper.decrypt解密后提取
+            // 从请求参数中提取音质等级和编码类型（/xeapi/ 新加密无法解密时退回默认值）
             var level = "exhigh"
             var encodeType = "aac"
             try {
@@ -646,28 +685,26 @@ class EAPIHook(private val module: XposedModule, private val appContext: Context
 
             val proxyResponse = requestProxyForSongUrl(ids, level, encodeType) ?: run {
                 LogUtils.w("EAPIHook: [$modeTag] 请求替换音源失败 ids=$ids")
-                return modified
+                return null
             }
 
             // 解析代理响应并合并
             val proxyJson = JSONObject(proxyResponse)
-            // 检查代理返回的code是否为200
             if (proxyJson.optInt("code") != 200) {
                 LogUtils.w("EAPIHook: [$modeTag] 返回code=${proxyJson.optInt("code")}，替换失败")
-                return modified
+                return null
             }
             val proxyDataArray = proxyJson.optJSONArray("data") ?: run {
                 LogUtils.w("EAPIHook: [$modeTag] 返回data为null")
-                return modified
+                return null
             }
 
             var replacedCount = 0
             for (i in 0 until proxyDataArray.length()) {
                 val proxySong = proxyDataArray.optJSONObject(i) ?: continue
                 val proxySongId = proxySong.optLong("id", 0)
-                var proxyUrl = proxySong.optString("url", "")
-                // 跳过无效的代理歌曲
-                if (proxySongId == 0L || proxyUrl.isNullOrEmpty()) continue
+                var proxyUrl = jsonText(proxySong, "url")
+                if (proxySongId == 0L || proxyUrl.isEmpty()) continue
 
                 // 解码/package/前缀URL
                 val decodedUrl = decodePackageUrl(proxyUrl)
@@ -675,11 +712,8 @@ class EAPIHook(private val module: XposedModule, private val appContext: Context
 
                 // 响应数据为空时，直接将代理返回的音源数据添加到data数组
                 if (dataArray.length() == 0) {
-                    proxySong.put("code", 200)
-                    // 本地会员：清洗代理返回中的试听/免费听字段
-                    if (LocalVipHelper.isEnabled()) {
-                        LocalVipHelper.sanitizeSongUrlInfo(proxySong)
-                    }
+                    proxySong.put("url", proxyUrl)
+                    applyReplacedSong(proxySong, proxySong)
                     dataArray.put(proxySong)
                     replacedCount++
                     LogUtils.d("EAPIHook: [$modeTag] 歌曲ID=$proxySongId 添加成功（响应原为空）")
@@ -688,40 +722,67 @@ class EAPIHook(private val module: XposedModule, private val appContext: Context
 
                 for (j in 0 until dataArray.length()) {
                     val songObj = dataArray.optJSONObject(j) ?: continue
-                    if (songObj.optLong("id") == proxySongId) {
-                        songObj.put("url", proxyUrl)
-                        songObj.put("code", 200)
-                        // 设置fee/flag/payed为0，确保VIP歌曲显示为免费可播放（参考master分支）
-                        songObj.put("fee", 0)
-                        songObj.put("flag", 0)
-                        songObj.put("payed", 0)
-                        songObj.remove("freeTrialInfo")
-                        // 本地会员：清洗试听/免费听字段，避免播放页显示“正在试听”
-                        if (LocalVipHelper.isEnabled()) {
-                            LocalVipHelper.sanitizeSongUrlInfo(songObj)
-                        }
-                        // 仅复制代理返回的非空字段，避免 null/空串覆盖原响应字段（level 被置空会显示“标准音质”）
-                        if (proxySong.optInt("br", 0) > 0) songObj.put("br", proxySong.optInt("br"))
-                        if (proxySong.optInt("size", 0) > 0) songObj.put("size", proxySong.optInt("size"))
-                        if (proxySong.optString("md5", "").isNotEmpty()) songObj.put("md5", proxySong.optString("md5"))
-                        if (proxySong.optString("type", "").isNotEmpty()) songObj.put("type", proxySong.optString("type"))
-                        if (proxySong.optString("level", "").isNotEmpty()) songObj.put("level", proxySong.optString("level"))
-                        if (proxySong.optString("encodeType", "").isNotEmpty()) songObj.put("encodeType", proxySong.optString("encodeType"))
-                        dataArray.put(j, songObj)
-                        replacedCount++
-                        LogUtils.d("EAPIHook: [$modeTag] 歌曲ID=$proxySongId 替换成功")
+                    if (songObj.optLong("id") != proxySongId) continue
+
+                    // 代理未替换成功（仍带试听标记，或地址没变）：保持原响应不动
+                    val originalUrl = jsonText(songObj, "url")
+                    if (proxySong.optJSONObject("freeTrialInfo") != null || proxyUrl == originalUrl) {
+                        LogUtils.d("EAPIHook: [$modeTag] 歌曲ID=$proxySongId 未替换（保持原响应）")
                         break
                     }
+
+                    songObj.put("url", proxyUrl)
+                    applyReplacedSong(songObj, proxySong)
+                    dataArray.put(j, songObj)
+                    replacedCount++
+                    LogUtils.d("EAPIHook: [$modeTag] 歌曲ID=$proxySongId 替换成功")
+                    break
                 }
             }
-            if (replacedCount > 0) {
-                LogUtils.i("EAPIHook: [$modeTag] 音源替换成功，共 $replacedCount 首 ids=$ids")
-            }
+            if (replacedCount == 0) return null
+            LogUtils.i("EAPIHook: [$modeTag] 音源替换成功，共 $replacedCount 首 ids=$ids")
             responseJson.put("data", dataArray)
             return responseJson.toString()
         } catch (e: Exception) {
             LogUtils.e("EAPIHook: 合并代理音源失败 - ${e.message}")
-            return modified
+            return null
+        }
+    }
+
+    /**
+     * 把代理返回的音源信息合并到原歌曲项：清除付费/试听标记、同步码率等字段、修正时长
+     * 仅在该条目确实被替换成完整音源时调用
+     */
+    private fun applyReplacedSong(songObj: JSONObject, proxySong: JSONObject) {
+        songObj.put("code", 200)
+        songObj.put("fee", 0)
+        songObj.put("flag", 0)
+        songObj.put("payed", 0)
+        songObj.remove("freeTrialInfo")
+        // 仅复制代理返回的非空字段，避免 null/空串覆盖原响应字段（level 被置空会显示“标准音质”）
+        if (proxySong.optInt("br", 0) > 0) songObj.put("br", proxySong.optInt("br"))
+        if (proxySong.optInt("size", 0) > 0) songObj.put("size", proxySong.optInt("size"))
+        val md5 = jsonText(proxySong, "md5")
+        if (md5.isNotEmpty()) songObj.put("md5", md5)
+        val type = jsonText(proxySong, "type")
+        if (type.isNotEmpty()) songObj.put("type", type)
+        val level = jsonText(proxySong, "level")
+        if (level.isNotEmpty()) songObj.put("level", level)
+        val enc = jsonText(proxySong, "encodeType")
+        if (enc.isNotEmpty()) songObj.put("encodeType", enc)
+        // 本地会员：清洗试听/免费听字段，避免播放页显示“正在试听”
+        if (LocalVipHelper.isEnabled()) {
+            LocalVipHelper.sanitizeSongUrlInfo(songObj)
+        }
+        // 试听响应的 time 是试听时长（如 35 秒），替换成完整音源后按 大小/码率 估算修正，
+        // 避免客户端按试听时长截断播放
+        val size = songObj.optInt("size", 0)
+        val br = songObj.optInt("br", 0)
+        if (size > 0 && br > 0) {
+            val durationMs = size.toLong() * 8000L / br
+            if (durationMs > songObj.optLong("time", 0)) {
+                songObj.put("time", durationMs)
+            }
         }
     }
 
@@ -822,7 +883,7 @@ class EAPIHook(private val module: XposedModule, private val appContext: Context
             conn.sslSocketFactory = sslContext.socketFactory
             conn.hostnameVerifier = HostnameVerifier { _, _ -> true }
             conn.requestMethod = "GET"
-            conn.connectTimeout = 10000
+            conn.connectTimeout = 3000
             conn.readTimeout = 10000
             conn.setRequestProperty("Cookie", "os=android")
             conn.setRequestProperty("User-Agent", "NeteaseMusic/8.10.05")

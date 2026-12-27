@@ -35,11 +35,12 @@ jobs:
           java-version: '21'
           distribution: 'temurin'
 
-      # 从远程仓库拉取 UnblockNeteaseMusic 服务端代码，应用酷我音源补丁后打包为 zip 放入 assets 目录
-      # 流程：克隆 → 应用 unblock-patch 补丁（修复酷我 type=1 提示音）→ 压缩为 zip → 删除旧资源 → 移动新 zip 到 assets 目录
+      # 从远程仓库拉取 UnblockNeteaseMusic 服务端代码，打包为 zip 放入 assets 目录
+      # dev 分支已包含音源匹配/酷我提示音等本地修补，enhanced 主分支保持与上游同步
+      # 流程：克隆 dev 分支 → 压缩为 zip（排除 .git 等隐藏文件）→ 删除旧资源 → 移动新 zip 到 assets 目录
       - name: Sync latest Unblocked Music source code
         run: |
-          git clone --depth=1 https://github.com/Zruiry/server.git && node unblock-patch/apply.js server && cd server && zip -r ../UnblockNeteaseMusic.zip . && cd .. && rm -rf ./app/src/main/assets/UnblockNeteaseMusic.zip && rm -rf server && mv ./UnblockNeteaseMusic.zip ./app/src/main/assets/UnblockNeteaseMusic.zip
+          git clone --depth=1 -b dev https://github.com/Zruiry/server.git && cd server && zip -r ../UnblockNeteaseMusic.zip . -x '.*' -x '*/.*' && cd .. && rm -rf ./app/src/main/assets/UnblockNeteaseMusic.zip && rm -rf server && mv ./UnblockNeteaseMusic.zip ./app/src/main/assets/UnblockNeteaseMusic.zip
 
       # 赋予 gradlew 可执行权限（Linux 环境必需）
       - name: Grant execute permission for gradlew

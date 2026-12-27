@@ -22,10 +22,12 @@
 package com.raincat.dolby_beta
 
 import com.raincat.dolby_beta.helper.ScriptHelper
+import com.raincat.dolby_beta.hook.AdRemoveHook
 import com.raincat.dolby_beta.utils.LogUtils
 import io.github.libxposed.api.XposedInterface
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface
+import java.io.File
 
 class MainHook : XposedModule() {
 
@@ -33,11 +35,14 @@ class MainHook : XposedModule() {
     private var attachBaseContextInitialized = false
     /** 标记onCreate阶段是否已初始化（防止多个Application类hook重复触发） */
     private var onCreateInitialized = false
+    /** 当前进程名（onModuleLoaded 保存，onPackageReady 判断主进程用） */
+    private var currentProcessName: String? = null
 
     override fun onModuleLoaded(param: XposedModuleInterface.ModuleLoadedParam) {
         // 启动分隔标记，便于在累积日志中定位每次启动（captureLog 场景）
         // 仅在主进程输出启动分隔标记，避免多进程重复输出（播放进程也会触发 onModuleLoaded）
         val processName = param.processName
+        currentProcessName = processName
         val isMainProcess = processName == "com.netease.cloudmusic" ||
             processName == "com.netease.cloudmusic.lite" ||
             processName == "com.hihonor.cloudmusic"
@@ -56,6 +61,17 @@ class MainHook : XposedModule() {
         val classLoader = param.classLoader
 
         LogUtils.i("MainHook: onPackageReady - 包名=$packageName, isFirstPackage=${param.isFirstPackage}")
+
+        // 开屏广告根判定预扫描：onPackageReady 比 attachBaseContext 更早，提前启动 DEX 扫描争取时间
+        // （仅当前包的主进程、且无缓存时才真正扫描；有缓存时只是一次文件存在性判断）
+        try {
+            val appInfo = param.applicationInfo
+            if (currentProcessName == packageName) {
+                AdRemoveHook.preloadScan(appInfo.sourceDir, File(appInfo.dataDir, "files"))
+            }
+        } catch (e: Throwable) {
+            LogUtils.w("MainHook: 开屏广告根判定预扫描启动失败 - ${e.message}")
+        }
 
         when (packageName) {
             "com.netease.cloudmusic" -> initHook(classLoader, packageName, false)

@@ -65,7 +65,7 @@ class SettingHelper private constructor(context: Context) {
 
         @JvmField val proxy_original_key = "β_proxy_original_key"
         @JvmField val proxy_original_title = "音源顺序（空格隔开）"
-        @JvmField val proxy_original_default = "kuwo migu pyncmd"
+        @JvmField val proxy_original_default = "kuwo migu kugou pyncmd"
 
         @JvmField val proxy_cover_title = "重新释放脚本"
         @JvmField val proxy_cover_sub = "当更新后或者发现UnblockNeteaseMusic运行不正常时可尝试重新释放脚本"
