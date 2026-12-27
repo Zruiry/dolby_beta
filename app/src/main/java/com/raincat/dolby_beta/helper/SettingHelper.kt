@@ -43,6 +43,10 @@ class SettingHelper private constructor(context: Context) {
         @JvmField val proxy_flac_title = "无损音质优先"
         @JvmField val proxy_flac_sub = "使用外部音源时优先获取无损音质，但并不是100%能获取到无损音质"
 
+        @JvmField val proxy_strict_key = "β_proxy_strict_key"
+        @JvmField val proxy_strict_title = "严格匹配"
+        @JvmField val proxy_strict_sub = "开启后仅接受严格匹配（歌名/版本/歌手/时长一致），匹配不到就不替换；关闭后允许跨歌手等宽松匹配兜底"
+
         @JvmField val http_proxy_key = "β_http_proxy_key"
         @JvmField val http_proxy_title = "代理服务器"
         @JvmField val http_proxy_default = "127.0.0.1"
@@ -131,6 +135,7 @@ class SettingHelper private constructor(context: Context) {
         settingMap[proxy_server_key] = sharedPreferences.getBoolean(proxy_server_key, false)
         settingMap[proxy_priority_key] = sharedPreferences.getBoolean(proxy_priority_key, false)
         settingMap[proxy_flac_key] = sharedPreferences.getBoolean(proxy_flac_key, false)
+        settingMap[proxy_strict_key] = sharedPreferences.getBoolean(proxy_strict_key, false)
 
         // 美化设置（深色跟随系统默认启用，保持与升级前一致）
         settingMap[beauty_follow_dark_key] = sharedPreferences.getBoolean(beauty_follow_dark_key, true)
@@ -167,6 +172,7 @@ class SettingHelper private constructor(context: Context) {
         deleteSetting(proxy_server_key)
         deleteSetting(proxy_priority_key)
         deleteSetting(proxy_flac_key)
+        deleteSetting(proxy_strict_key)
         deleteSetting(beauty_follow_dark_key)
         deleteSetting(beauty_tab_hide_key)
         deleteSetting(beauty_ad_key)
@@ -192,6 +198,7 @@ class SettingHelper private constructor(context: Context) {
         settingMap[proxy_server_key] = false
         settingMap[proxy_priority_key] = false
         settingMap[proxy_flac_key] = false
+        settingMap[proxy_strict_key] = false
         settingMap[beauty_follow_dark_key] = true
         settingMap[beauty_tab_hide_key] = false
         settingMap[beauty_ad_key] = true

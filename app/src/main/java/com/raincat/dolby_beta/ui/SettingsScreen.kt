@@ -497,6 +497,9 @@ private fun ProxyScreen(
     var flacEnabled by remember {
         mutableStateOf(SettingHelper.getInstance().getSetting(SettingHelper.proxy_flac_key))
     }
+    var strictEnabled by remember {
+        mutableStateOf(SettingHelper.getInstance().getSetting(SettingHelper.proxy_strict_key))
+    }
     val setPriority = { new: Boolean ->
         priorityEnabled = new
         SettingHelper.getInstance().setSetting(SettingHelper.proxy_priority_key, new)
@@ -504,6 +507,10 @@ private fun ProxyScreen(
     val setFlac = { new: Boolean ->
         flacEnabled = new
         SettingHelper.getInstance().setSetting(SettingHelper.proxy_flac_key, new)
+    }
+    val setStrict = { new: Boolean ->
+        strictEnabled = new
+        SettingHelper.getInstance().setSetting(SettingHelper.proxy_strict_key, new)
     }
 
     SectionLabel("代理设置", colors)
@@ -570,6 +577,9 @@ private fun ProxyScreen(
             CardDivider(colors)
             SwitchItem(SettingHelper.proxy_flac_title, SettingHelper.proxy_flac_sub,
                 flacEnabled, setFlac, colors)
+            CardDivider(colors)
+            SwitchItem(SettingHelper.proxy_strict_title, SettingHelper.proxy_strict_sub,
+                strictEnabled, setStrict, colors)
             CardDivider(colors)
             ActionItem(SettingHelper.proxy_cover_title, SettingHelper.proxy_cover_sub, colors) {
                 ScriptHelper.initScript(activity, true)

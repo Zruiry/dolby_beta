@@ -113,6 +113,8 @@ Hook / HookOther (初始化入口)
 - **2026-12-27 统一匹配器（全部音源）**：原补丁只覆盖酷我/咪咕，QQ/酷狗/bodian/joox/bilibili 仍用上游 `select`（前 5 条时长 ±5s，否则 `list[0]`，不校验歌手/版本），且酷我/咪咕旧逻辑存在反向漏判（目标 Live 配到录音室版）、歌手不匹配可能入选、loose 兜底取首条。改为统一打分匹配器（`src/provider/select.js` + bundle 模块 9147，全部 provider 共用）；酷我/咪咕改用 `select.rank`；酷狗补 `artists`；QQ 搜索条数 5→10。实测（真实接口）：酷我/咪咕/酷狗/QQ《晴天》原版→原版、Live→Live、DJ版→DJ版（QQ 无 DJ 版时严格失败）；《素颜》原版→许嵩/何曼婷 238s；《爱殇》原版→小时姑娘 304s（阿YueYue 翻唱被歌手校验剔除）；《玫瑰花的葬礼》→许嵩 258/260s；源码版与压缩版结果一致（版本 3552 `3.5.4.zr12` 触发重释放）
 - **2026-12-27 修复（宽松兜底不再放宽版本）**：《好久不见》(金玟岐，网易云 29095462 / 158s) 被匹配成酷我《好久不见 (DJ 骁云版)》92s —— 酷我原版（id 296034021）`convert_url2` 返回 `type=1` 提示音不可用，严格匹配全失败（咪咕无该歌手、pyncmd 返回 521），宽松兜底因 `isVersionMatched` 在 loose 下直接返回 true，把 DJ 版当成候选。修复：`select.js`/`select.min.js` 删除 loose 跳过版本判定的分支，宽松兜底只放宽时长（>10s 不再剔除），版本与歌手仍严格；源里没有对应版本时不替换（保留原响应）。本地复现 `match(29095462, ['kuwo','migu','pyncmd'])` 由返回酷我 DJ 版变为 `No audioData!`（不替换）；回归用例（晴天/素颜/爱殇/好久不见 × 酷我/咪咕/酷狗/QQ）严格与宽松均只选中对应版本，源码与压缩版差异 0（版本 3553 `3.5.4.zr13` 触发重释放）；同时把默认音源顺序改为 `kuwo migu kugou pyncmd`（版本 3554 `3.5.4.zr14`），酷狗可提供金玟岐原版 158s
 
+- **2026-12-27 跨歌手兜底 + 「严格匹配」开关 + 兜底性能优化**：《最后一次的温柔》(郑源, 26599570) 网易云 `url=null code=404`（无版权），且全源无郑源版—​—只有兰雨版 196s（同名同版本、时长差 0.75s）→ 歌手校验直接剔除导致匹配失败。①`select.js`/bundle 新增 `info.allowCrossArtist`：`matchArtist=0` 时仅接受「歌名全名一致 + 版本一致（已校验）+ 时长差 ≤2s」的候选（无时长信息的咪咕不接受），用于网易云条目歌手与音源库不一致；②`match.js` 在严格轮/宽松轮都失败后新增第三轮兜底（`loose:true, allowCrossArtist:true`）；③模块「音源代理设置-本地代理配置」新增「严格匹配」开关（`SettingHelper.proxy_strict_key`，**默认关闭**，切换仅保存设置、不自动重启本地脚本，下次启动/手动重启脚本后生效）：`ScriptHelper.getScriptCommand()` 增加 `STRICT_MATCH=%s` 环境变量，`STRICT_MATCH=true` 时 `match.js` 只跑严格轮，匹配不到就保留原响应（不替换）；④性能：兜底轮直接复用同一个 `audioInfo` 对象（kuwo/migu 搜索命中缓存）、兜底轮跳过 `pyncmd`（按 id 取地址与 loose 无关）、`pyncmd` 单独 4s 超时（gdstudio 在设备网络会 10s 超时/521 HTML，拖垮整轮超过模块 10s 读超时）。实测：默认(关)→ 6s 内 `Replaced: [26599570]`（酷我兰雨版 `M800001yS0ZP150JAo.mp3`）并正常播放；开严格→ `No audioData!` 不替换（同批的《该死的温柔》仍严格替换）；再关→恢复 `Replaced`
+
 **实测**：`爱殇 (电视剧《东宫》插曲)` → 酷我原唱 320k（`trackmedia/M800004IF5qE1Xp8ZU`）；`知我`（1394167216，原曲不在酷我库）→ 酷我 reject，咪咕返回原唱（`freetyst.nf.migu.cn`，size 4438519、time 277321）；`心如止水`/`孤勇者`/`泡沫` 等仍正常匹配。
 
 ### 类名混淆处理
@@ -235,6 +237,7 @@ module.hook(method).intercept(object : XposedInterface.Hooker {
   - `/eapi/delivery/batch-deliver`：删除 `data["118"]`（侧边栏会员卡投放）与 `data["122"]`（底部引导条），让 RN 走 `getFallbackCardDeliveryData` 本地兜底，渲染 `黑胶SVIP·柒` 金卡
   - `/eapi/vipnewcenter/app/resource/newaccountpage`：旧版侧边栏账号卡兜底改写 `mainTitle/subTitle/buttonTitle`
   - `link` 投放资源（路径用 `contains` 匹配）：`/eapi/link/position/show/resource` 中 `data.crossPlatformResource` 若为 `minibar_guide_info` 且含 `freeListen`/「免费听/畅听/试听」文案（我的页迷你条上方「免费听时长已耗尽」横幅），置为 `null`；`/eapi/link/scene/show/resource/scene-code/player` 中 `data.hints` 若为 `player_bottom_toast` / `tsBubbleGuideNewStyleChannel`（播放页「正在试听 VIP¥1.8畅听整月」浮层）则移除该项
+  - 播放页激励广告入口（9.6.48 实测）：`/eapi/link/scene/show/resource/scene-code/player` 的 `data.hints` 中 `code` 含 `IncentiveAd` 的项移除（实测为 `player@player_top_right_rcmd_toast@playerIncentiveAdViewChannel`：`template.extra.viewType=PlayerIncentiveAdView`、`data.extra.channelCode=playerIncentiveAdViewChannel`、`data.extra.generalizedObject.uiData={title:"续时长", actionUrl:"orpheus://nm/motivationAd/show?adPosition=400002&source=118&..."}`），判定见 `LocalVipHelper.isPlayerIncentiveAdHint`（code/channelCode/viewType 含 `IncentiveAd` 或 uiData.actionUrl 含 `motivationAd`）。该入口即播放页右上角「免|续时长」（`countDownTv`），点击会拉起激励视频广告（`AdMotivationVideoActivity`）→ 播放页广告卡片（`playerMotivateAdContainer`，唱吧「点击免费听歌20分钟 去领取」）；移除后入口消失（UI 无 `countDownTv`/「续时长」），不会出现该广告
 - **播放响应清洗**：`LocalVipHelper.sanitizeSongUrlInfo` 将非云盘歌曲 `fee/flag/payed=0` 并移除 `freeTrialInfo/freeTrialPrivilege/freeTimeTrialPrivilege`；由 `EAPIHelper.modifyPlayer` 与 `EAPIHook.replaceEmptyUrlWithProxy` 调用，避免播放页进入试听/免费听流程。代理合并字段时仅复制非空值（`level` 为 null 会覆盖成空串导致显示「标准音质」）
 - **原生权限 Hook**（`LocalVipHook`）：
   - `UserPrivilege.fromJson(JSONObject)`：解析前改写 `data`；`UserPrivilege.getSPLogVipType(UserPrivilege)` 对已登录用户恒返回 `"300"`
@@ -292,6 +295,7 @@ Release 构建必须启用 `minifyEnabled true`，因为 libxposed API 类不能
 | `proxy_cover_key` | 重新释放脚本 | false |
 | `proxy_flac_key` | 本地代理无损音质优先 | false |
 | `proxy_priority_key` | 音源优先级 | false |
+| `proxy_strict_key` | 严格匹配（开：仅严格匹配，匹配不到不替换；关：允许宽松/跨歌手兜底） | false |
 | `beauty_follow_dark_key` | 设置界面深色模式跟随系统 | true |
 | `beauty_tab_hide_key` | 精简Tab | false |
 | `beauty_ad_key` | 去广告（开屏/评论区插入广告/横幅等） | true |

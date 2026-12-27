@@ -253,7 +253,7 @@ object LocalVipHelper {
             var removed = false
             for (i in 0 until hints.length()) {
                 val hint = hints.optJSONObject(i) ?: continue
-                if (isTrialHint(hint)) {
+                if (isTrialHint(hint) || isPlayerIncentiveAdHint(hint)) {
                     removed = true
                 } else {
                     kept.put(hint)
@@ -287,6 +287,31 @@ object LocalVipHelper {
         val channel = extra.optString("channelCode")
         if (channel.contains("tsBubbleGuideNewStyleChannel")) return true
         return isTrialPromoText(extra.optString("title"), extra.optString("actionTitle"), channel)
+    }
+
+    /**
+     * 判断 hint 是否为播放页激励视频广告入口（看广告领免费听时长）
+     *
+     * 实测 9.6.48：/eapi/link/scene/show/resource/scene-code/player 的 data.hints 中
+     * - code = player@player_top_right_rcmd_toast@playerIncentiveAdViewChannel
+     * - template.extra.viewType = PlayerIncentiveAdView
+     * - data.extra.channelCode = playerIncentiveAdViewChannel
+     * - data.extra.generalizedObject.uiData = {title: 续时长, actionUrl: orpheus://nm/motivationAd/show?...}
+     * 移除后播放页右上角「续时长」入口消失，也就不会再拉起激励视频广告
+     */
+    private fun isPlayerIncentiveAdHint(hint: JSONObject): Boolean {
+        val code = hint.optString("code")
+        if (code.contains("IncentiveAd")) return true
+        val templateExtra = hint.optJSONObject("template")?.optJSONObject("extra")
+        if (templateExtra != null && templateExtra.optString("viewType").contains("IncentiveAd")) {
+            return true
+        }
+        val extra = hint.optJSONObject("data")?.optJSONObject("extra") ?: return false
+        if (extra.optString("channelCode").contains("IncentiveAd")) return true
+        val actionUrl = extra.optJSONObject("generalizedObject")
+            ?.optJSONObject("uiData")
+            ?.optString("actionUrl")
+        return actionUrl != null && actionUrl.contains("motivationAd")
     }
 
     /**
